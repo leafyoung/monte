@@ -611,6 +611,52 @@ impl KalshiRestClient {
         })
     }
 
+    /// A fully executed order is absent from resting orders, and REST fills
+    /// may identify it only by venue ID. Check ownership before binding it.
+    pub(super) async fn fill_client_id(
+        &self,
+        category: KalshiCategory,
+        fill: &KalshiRestFill,
+        subaccount: Option<u32>,
+    ) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Detail {
+            order: RestOrderWire,
+        }
+        let prefix = match category {
+            KalshiCategory::Event => "/portfolio/orders",
+            KalshiCategory::Perp => "/margin/orders",
+        };
+        let path = format!("{prefix}/{}", fill.order_id);
+        let headers = self.sign_headers("GET", &path).map_err(|e| e.summary())?;
+        let response = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let Detail { order } = parse_json_response(response)
+            .await
+            .map_err(|e| e.summary())?;
+        if order.order_id != fill.order_id
+            || order.subaccount.unwrap_or_default() != subaccount.unwrap_or_default()
+            || !order
+                .ticker
+                .or(order.market_ticker)
+                .is_some_and(|t| t.eq_ignore_ascii_case(&fill.ticker))
+        {
+            return Err(format!(
+                "Kalshi order details mismatch for fill {}",
+                fill.trade_id
+            ));
+        }
+        order
+            .client_order_id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missing Kalshi client ID for order {}", fill.order_id))
+    }
+
     /// List fills for `ticker` (paginated), optionally filtered to fills at or
     /// after `min_ts_secs`.
     pub async fn list_fills(
@@ -677,7 +723,13 @@ impl KalshiRestClient {
                     .as_deref()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(0.0);
-                let ts_ms = f.ts_ms.or_else(|| f.ts.map(|s| s.saturating_mul(1_000)));
+                let ts_ms = f
+                    .ts_ms
+                    .or_else(|| {
+                        f.created_time
+                            .and_then(|t| t.timestamp_millis().try_into().ok())
+                    })
+                    .or_else(|| f.ts.map(|s| s.saturating_mul(1_000)));
                 all.push(KalshiRestFill {
                     trade_id: f.trade_id.or(f.fill_id).unwrap_or_default(),
                     order_id: f.order_id,
@@ -1160,6 +1212,8 @@ struct RestOrdersEnvelope {
 
 #[derive(Deserialize)]
 struct RestOrderWire {
+    #[serde(alias = "subaccount_number")]
+    subaccount: Option<u32>,
     order_id: String,
     #[serde(default)]
     client_order_id: Option<String>,
@@ -1216,8 +1270,9 @@ struct RestFillWire {
     count_fp: Option<String>,
     #[serde(default)]
     count: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "fees")]
     fee_cost: Option<String>,
+    created_time: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     is_taker: Option<bool>,
     #[serde(default)]

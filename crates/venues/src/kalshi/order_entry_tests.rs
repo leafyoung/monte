@@ -47,6 +47,8 @@ struct FakeState {
     canceled_ids: Vec<String>,
     signed_requests: usize,
     lose_create_reply: bool,
+    refuse_reconnect: bool,
+    fill_on_create: bool,
     lose_cancel: bool,
     hide_next_listing: bool,
     fill_pages: usize,
@@ -68,6 +70,8 @@ impl FakeState {
             canceled_ids: Vec::new(),
             signed_requests: 0,
             lose_create_reply: false,
+            refuse_reconnect: false,
+            fill_on_create: false,
             lose_cancel: false,
             hide_next_listing: false,
             fill_pages: 0,
@@ -172,7 +176,7 @@ impl FakeKalshiServer {
 }
 
 async fn handle_ws(stream: tokio::net::TcpStream, state: Arc<Mutex<FakeState>>) {
-    if state.lock().unwrap().lose_create_reply {
+    if state.lock().unwrap().refuse_reconnect {
         return; // Keep the worker in recovery until shutdown.
     }
     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
@@ -287,6 +291,17 @@ fn route_http(
                     "market_version": 1
                 }
             }),
+        );
+    }
+
+    if method == "GET" && path == "/trade-api/v2/margin/orders/oid-1" {
+        let o = &st.orders["oid-1"];
+        return (
+            200,
+            json!({"order": {
+                "order_id":o.order_id, "ticker":o.ticker, "client_order_id":o.client_order_id,
+                "subaccount":0, "remaining_count":"0.00", "fill_count":o.count
+            }}),
         );
     }
 
@@ -406,6 +421,11 @@ fn route_http(
                     status: "resting".to_owned(),
                 },
             );
+        }
+        if st.fill_on_create {
+            st.orders.get_mut(&oid).unwrap().status = "executed".into();
+            st.position = 2.5;
+            st.fills.push(margin_rest_fill());
         }
         if st.lose_create_reply {
             st.hide_next_listing = true;
@@ -733,6 +753,14 @@ fn refuses_startup_when_foreign_market_has_resting_order() {
     assert!(err.contains("KXOTHER-26DEC"), "unexpected error: {err}");
 }
 
+fn margin_rest_fill() -> Value {
+    json!({
+        "fill_id":"pt-1", "order_id":"oid-1", "ticker":"KXXRPPERP",
+        "is_taker":false, "side":"bid", "price":"0.7925", "count":"2.50",
+        "fees":"0.0050", "created_time":"2026-12-14T00:00:00.123Z"
+    })
+}
+
 #[test]
 fn perp_reconnect_reconciles_missed_fill_and_position() {
     let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Perp, "KXXRPPERP"));
@@ -759,17 +787,7 @@ fn perp_reconnect_reconciles_missed_fill_and_position() {
         st.orders.get_mut("oid-1").unwrap().status = "executed".to_owned();
         st.fill_pages = 51;
         st.position = 2.5;
-        st.fills.push(json!({
-            "trade_id": "pt-1",
-            "order_id": "oid-1",
-            "market_ticker": "KXXRPPERP",
-            "is_taker": false,
-            "side": "bid",
-            "price": "0.7925",
-            "count": "2.50",
-            "fee_cost": "0.0050",
-            "ts_ms": 1797000005000_u64
-        }));
+        st.fills.push(margin_rest_fill());
     }
     server.drop_ws();
 
@@ -777,10 +795,10 @@ fn perp_reconnect_reconciles_missed_fill_and_position() {
         e.iter()
             .any(|ev| matches!(ev, OrderEvent::Filled { left_book: true, .. }))
     });
-    assert!(
-        evs.iter()
-            .any(|ev| matches!(ev, OrderEvent::Filled { left_book: true, .. }))
-    );
+    assert!(evs.iter().any(|ev| matches!(ev,
+        OrderEvent::Filled { fee_quote, timestamp: 1_797_206_400_123_000_000, .. }
+            if (*fee_quote - 0.005).abs() < 1e-12
+    )));
 }
 
 #[test]
@@ -841,6 +859,7 @@ fn shutdown_finds_unacknowledged_create_by_client_id() {
     let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Event, "KXTEST-26DEC"));
     let cfg = test_config(&server, KalshiCategory::Event, "KXTEST-26DEC");
     let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+    server.state.lock().unwrap().refuse_reconnect = true;
     server.state.lock().unwrap().lose_create_reply = true;
     venue
         .submit(make_submit(
@@ -946,4 +965,98 @@ fn margin_balance_selects_available_funds_for_configured_subaccount() {
             .iter()
             .any(|p| p.contains("/margin/positions?") && p.contains("subaccount=3"))
     );
+}
+
+#[test]
+fn reconnect_retries_a_missing_create_before_releasing_the_order() {
+    let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Event, "KXTEST-26DEC"));
+    let cfg = test_config(&server, KalshiCategory::Event, "KXTEST-26DEC");
+    let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+    server.state.lock().unwrap().lose_create_reply = true;
+    venue
+        .submit(make_submit(
+            "o1",
+            "KALSHI.KXTEST-26DEC",
+            Side::Buy,
+            0.55,
+            10.0,
+            true,
+        ))
+        .unwrap();
+    let events = drain_until(&mut venue, |e| !e.is_empty());
+    assert!(matches!(&events[..], [OrderEvent::Accepted { .. }]));
+    drop(venue);
+    assert_eq!(
+        server.state.lock().unwrap().orders["oid-1"].status,
+        "canceled"
+    );
+}
+
+#[test]
+fn reconnect_binds_a_fully_executed_create_from_order_details() {
+    let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Perp, "KXXRPPERP"));
+    let cfg = test_config(&server, KalshiCategory::Perp, "KXXRPPERP");
+    let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.lose_create_reply = true;
+        st.fill_on_create = true;
+    }
+    venue
+        .submit(make_submit(
+            "p1",
+            "KALSHI.PERP.XRPUSDP",
+            Side::Buy,
+            0.7925,
+            2.5,
+            false,
+        ))
+        .unwrap();
+    let events = drain_until(&mut venue, |e| e.len() >= 2);
+    assert!(matches!(&events[..], [OrderEvent::Accepted { .. },
+        OrderEvent::Filled { internal_order_id, left_book: true, .. }
+    ] if internal_order_id.as_str() == "p1"));
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn margin_cancellation_without_status_waits_for_reported_fills() {
+    for filled in ["0.00", "1.00"] {
+        let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Perp, "KXXRPPERP"));
+        let cfg = test_config(&server, KalshiCategory::Perp, "KXXRPPERP");
+        let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+        venue
+            .submit(make_submit(
+                "p1",
+                "KALSHI.PERP.XRPUSDP",
+                Side::Buy,
+                0.7925,
+                2.5,
+                false,
+            ))
+            .unwrap();
+        drain_until(&mut venue, |e| !e.is_empty());
+        server.send_ws_json(json!({"type":"user_order","msg":{
+            "order_id":"oid-1","ticker":"KXXRPPERP","remaining_count":"0.00",
+            "fill_count":filled,"last_update_reason":"HaltCancel","subaccount_number":0
+        }}));
+        if filled != "0.00" {
+            server.send_ws_json(json!({"type":"fill","msg":{
+                "trade_id":"t1","order_id":"oid-1","market_ticker":"KXXRPPERP",
+                "side":"bid","price":"0.7925","count":filled
+            }}));
+        }
+        let events = drain_until(&mut venue, |e| !e.is_empty());
+        if filled == "0.00" {
+            assert!(matches!(&events[..], [OrderEvent::Expired { .. }]));
+        } else {
+            assert!(matches!(
+                &events[..],
+                [OrderEvent::Filled {
+                    left_book: true,
+                    ..
+                }]
+            ));
+        }
+    }
 }

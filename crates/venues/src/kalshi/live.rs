@@ -810,7 +810,7 @@ async fn recover_session(
 
     let mut last_venue_pos = 0.0_f64;
     let mut last_expected_pos = 0.0_f64;
-    let mut converged = false;
+    let mut confirmed_resting = None;
     for attempt in 0..RECONCILE_MAX_ATTEMPTS {
         // Drain any immediately-ready WS frames before polling REST so fills
         // already pushed on the new socket are folded into tracker state.
@@ -846,10 +846,19 @@ async fn recover_session(
                     e.summary()
                 ))
             })?;
-        for f in &fills {
+        for mut f in fills {
+            if state.tracker.needs_order_lookup(&f) {
+                f.client_order_id = Some(
+                    state
+                        .rest
+                        .fill_client_id(state.config.category, &f, state.config.subaccount)
+                        .await
+                        .map_err(ExecutionError::new)?,
+                );
+            }
             let events = state
                 .tracker
-                .on_rest_fill(f, now)
+                .on_rest_fill(&f, now)
                 .map_err(ExecutionError::new)?;
             output.emit_all(events);
         }
@@ -873,8 +882,31 @@ async fn recover_session(
         last_venue_pos = venue_pos;
         last_expected_pos = expected_pos;
         if (venue_pos - expected_pos).abs() <= POSITION_TOLERANCE {
-            converged = true;
-            break;
+            let resting = state
+                .rest
+                .list_open_orders(
+                    state.config.category,
+                    Some(&state.config.ticker),
+                    state.config.subaccount,
+                )
+                .await
+                .map_err(|e| {
+                    ExecutionError::new(format!(
+                        "Kalshi reconnect list_open_orders failed: {}",
+                        e.summary()
+                    ))
+                })?;
+            if !state.tracker.unresolved_create(&resting) {
+                confirmed_resting = Some(resting);
+                break;
+            }
+            // Poll fills again too: the missing order may execute between reads.
+            if attempt + 1 == RECONCILE_MAX_ATTEMPTS {
+                return Err(ExecutionError::new(format!(
+                    "Kalshi create on {} still unresolved, stopping for cleanup",
+                    state.config.ticker
+                )));
+            }
         }
         if attempt + 1 < RECONCILE_MAX_ATTEMPTS {
             if drain_commands_during_recovery(commands, output, VENUE_NAME) {
@@ -883,31 +915,17 @@ async fn recover_session(
             tokio::time::sleep(RECONCILE_RETRY_DELAY).await;
         }
     }
-    if !converged {
+    let Some(resting) = confirmed_resting else {
         return Err(ExecutionError::new(format!(
             "Kalshi position mismatch on {} after reconnect: venue={last_venue_pos}, tracked={last_expected_pos}",
             state.config.ticker
         )));
-    }
+    };
     state.min_fill_ts_secs =
         ((now_unix_ms() / 1_000) as i64).saturating_sub(FILL_LOOKBACK_SECS);
 
     // 3. Reconcile open orders now that fills and position have converged.
     let now = now_timestamp_ns();
-    let resting = state
-        .rest
-        .list_open_orders(
-            state.config.category,
-            Some(&state.config.ticker),
-            state.config.subaccount,
-        )
-        .await
-        .map_err(|e| {
-            ExecutionError::new(format!(
-                "Kalshi reconnect list_open_orders failed: {}",
-                e.summary()
-            ))
-        })?;
     let settled = state.tracker.reconcile_open_orders(&resting, now);
     output.emit_all(settled);
 

@@ -84,6 +84,7 @@ pub struct WsUserOrderMsg<'a> {
     pub market_ticker: Option<&'a str>,
     #[serde(default)]
     pub status: Option<&'a str>,
+    pub last_update_reason: Option<&'a str>,
     #[serde(default)]
     pub remaining_count_fp: Option<&'a str>,
     #[serde(default)]
@@ -140,7 +141,7 @@ struct TrackedOrder {
     qty_lots: u64,
     filled_lots: u64,
     is_ioc: bool,
-    ioc_final_filled_lots: Option<u64>,
+    final_filled_lots: Option<u64>,
     cancel_requested: bool,
     acked: bool,
     terminal: bool,
@@ -271,7 +272,7 @@ impl KalshiOrderTracker {
             qty_lots,
             filled_lots: 0,
             is_ioc: request.time_in_force == TimeInForce::Ioc,
-            ioc_final_filled_lots: None,
+            final_filled_lots: None,
             cancel_requested: false,
             acked: false,
             terminal: false,
@@ -323,7 +324,7 @@ impl KalshiOrderTracker {
         let remaining = parse_count_or_zero(resp.remaining_count.as_deref());
         let filled = parse_count_or_zero(resp.fill_count.as_deref());
         if (is_ioc || order.is_ioc) && remaining == 0 && !order.terminal {
-            order.ioc_final_filled_lots = Some(filled);
+            order.final_filled_lots = Some(filled);
             if order.filled_lots >= filled {
                 order.terminal = true;
                 if order.filled_lots < order.qty_lots {
@@ -508,7 +509,7 @@ impl KalshiOrderTracker {
             qty_lots: prepared.total_lots,
             filled_lots,
             is_ioc: false,
-            ioc_final_filled_lots: None,
+            final_filled_lots: None,
             cancel_requested: false,
             acked: true,
             terminal: false,
@@ -616,6 +617,24 @@ impl KalshiOrderTracker {
         )
     }
 
+    pub(super) fn needs_order_lookup(&self, fill: &KalshiRestFill) -> bool {
+        fill.ticker.eq_ignore_ascii_case(self.ticker())
+            && !self.seen_trade_ids.contains(&fill.trade_id)
+            && fill.client_order_id.as_deref().is_none_or(str::is_empty)
+            && !self.by_venue_id.contains_key(&fill.order_id)
+    }
+
+    /// An empty listing alone cannot disprove a create whose reply was lost.
+    pub(super) fn unresolved_create(&self, resting: &[KalshiRestOrder]) -> bool {
+        self.orders.values().any(|order| {
+            !order.terminal
+                && !order.acked
+                && !resting.iter().any(|listed| {
+                    listed.client_order_id.as_deref() == Some(order.client_order_id.as_str())
+                })
+        })
+    }
+
     /// Apply a REST fill discovered during reconnect reconciliation.
     pub fn on_rest_fill(
         &mut self,
@@ -715,7 +734,7 @@ impl KalshiOrderTracker {
         self.position_lots += signed;
         let left_book = order.filled_lots >= order.qty_lots
             || order
-                .ioc_final_filled_lots
+                .final_filled_lots
                 .is_some_and(|exp| order.filled_lots >= exp);
         if left_book {
             order.terminal = true;
@@ -785,47 +804,48 @@ impl KalshiOrderTracker {
                 transaction_hash: None,
             }));
         }
-        if let Some(status) = msg.status {
-            let is_canceled = status.eq_ignore_ascii_case("canceled");
-            let is_ioc_executed = order.is_ioc && status.eq_ignore_ascii_case("executed");
-            if (is_canceled || is_ioc_executed) && !order.terminal {
-                if order.is_ioc {
-                    let reported_filled = msg
-                        .fill_count_fp
-                        .or(msg.fill_count)
-                        .and_then(|s| parse_qty_lots(s).ok())
-                        .unwrap_or(0);
-                    let expected_filled = order
-                        .ioc_final_filled_lots
-                        .unwrap_or(0)
-                        .max(reported_filled);
-                    if expected_filled > order.filled_lots {
-                        order.ioc_final_filled_lots = Some(expected_filled);
-                        return events;
-                    }
-                    if is_ioc_executed && order.filled_lots == 0 {
-                        // Fill event has not arrived yet; let apply_fill_inner terminate it.
-                        return events;
-                    }
-                    if order.filled_lots >= order.qty_lots {
-                        order.terminal = true;
-                        return events;
-                    }
-                }
-                order.terminal = true;
-                if order.cancel_requested {
-                    events.push(stamp.event(OrderEvent::CancelAccepted {
-                        internal_order_id: internal_id,
-                        timestamp: stamp.timestamp(),
-                        transaction_hash: None,
-                    }));
-                } else {
-                    events.push(stamp.event(OrderEvent::Expired {
-                        internal_order_id: internal_id,
-                        timestamp: stamp.timestamp(),
-                        transaction_hash: None,
-                    }));
-                }
+        // Margin omits status. ReduceOnlyCancel may only cap the size,
+        // so a cancellation reason alone does not prove the order is gone.
+        let canceled = msg
+            .status
+            .is_some_and(|s| s.eq_ignore_ascii_case("canceled"))
+            || (self.rules.category == KalshiCategory::Perp
+                && msg
+                    .last_update_reason
+                    .is_some_and(|r| r.ends_with("Cancel"))
+                && msg.remaining_count.and_then(|s| parse_qty_lots(s).ok()) == Some(0));
+        let executed = order.is_ioc
+            && msg
+                .status
+                .is_some_and(|s| s.eq_ignore_ascii_case("executed"));
+        if (canceled || executed) && !order.terminal {
+            let reported = msg
+                .fill_count_fp
+                .or(msg.fill_count)
+                .and_then(|s| parse_qty_lots(s).ok())
+                .unwrap_or(0);
+            let expected = order.final_filled_lots.unwrap_or(0).max(reported);
+            if expected > order.filled_lots {
+                // The final fill can follow the user_order frame on the other channel.
+                order.final_filled_lots = Some(expected);
+                return events;
+            }
+            if executed && order.filled_lots == 0 {
+                return events;
+            }
+            order.terminal = true;
+            if order.cancel_requested {
+                events.push(stamp.event(OrderEvent::CancelAccepted {
+                    internal_order_id: internal_id,
+                    timestamp: stamp.timestamp(),
+                    transaction_hash: None,
+                }));
+            } else {
+                events.push(stamp.event(OrderEvent::Expired {
+                    internal_order_id: internal_id,
+                    timestamp: stamp.timestamp(),
+                    transaction_hash: None,
+                }));
             }
         }
         events

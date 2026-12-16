@@ -11,7 +11,7 @@ Live trading on Kalshi binary Event markets (`trade-api/v2/portfolio/events/orde
 | **Client order IDs** | No (`client_order_ids: false` — Kalshi cancels and amends take the venue `order_id`; `client_order_id` is still sent on create/amend for idempotency and reconciliation) |
 | **Native modify** | Yes (`ModifySupport::Supported`, `ModifyPipelining::None`, `rejected_modify_keeps_parent: true`; `POST .../orders/{id}/amend` updates `order_id` and `client_order_id`) |
 | **Fills** | Real-time `fill` channel on User WS, deduplicated by `trade_id`; reconnect recovery via `GET .../fills` |
-| **Fees** | Reported per fill (`fills_report_fees: true` via `fee_cost`); no flat default simulation fee in `crates/venues/src/fees.rs` (`None` — event fees are nonlinear in price and perp fees vary by asset class/tier) |
+| **Fees** | Reported per fill (`fills_report_fees: true` via `fee_cost` or Perp REST `fees`); no flat default simulation fee in `crates/venues/src/fees.rs` (`None` — event fees are nonlinear in price and perp fees vary by asset class/tier) |
 | **Position & margin** | Starting position & post-reconnect check via `GET /portfolio/positions` (event) or `GET /margin/positions` (perp); USD cash balance via `GET .../balance` |
 | **Startup** | Validates instrument, status, and tick grid against market REST endpoint; cancels own ticker via `resting_at_startup`; refuses if orders rest on another ticker |
 | **Shutdown** | Per-order `DELETE .../orders/{id}` (`shutdown_grace_secs`: `10` s); `cancel_all` is `false` because Kalshi batch cancel has no ticker filter |
@@ -44,7 +44,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 ## Fills and Fees
 
 - **Fills:** delivered in real time on the User WS `fill` channel and reconciled via `GET /portfolio/fills` (event) or `GET /margin/fills` (perp), deduplicated by `trade_id`.
-- **Liquidity & fees:** each fill carries `is_taker` (`Aggressive` vs `Passive`) and exact `fee_cost` (`fills_report_fees: true`). `crates/venues/src/fees.rs` returns `None` for Kalshi so simulations must supply an explicit fee schedule appropriate to the contract and price regime.
+- Perp recovery reads `fees` and `created_time` from REST fills. A Perp cancellation with zero remaining quantity waits for any reported fills still in transit before closing the order.
+- **Liquidity & fees:** each fill carries `is_taker` (`Aggressive` vs `Passive`) and the reported fee (`fills_report_fees: true`). `crates/venues/src/fees.rs` returns `None` for Kalshi so simulations must supply an explicit fee schedule appropriate to the contract and price regime.
 
 ## Position and Margin
 
@@ -74,6 +75,7 @@ Shutdown:
 | --- | --- | --- |
 | **HTTP `429` / `too_many_requests`** | Backoff | `RejectReason::RateLimited` → strategy rate-limit backoff |
 | **Ambiguous REST reply (`408`/`5xx`/transport) or User WS disconnect/silence (>45 s)** | Recoverable | Reconnects User WS, reconciles `GET .../fills` and `GET .../orders`, settles any filled/canceled orders, and verifies position against `GET .../positions`. If an order still rests after an ambiguous cancel, the worker emits `CancelRejected` so the caller can retry |
+| **Unconfirmed create after reconnect** | Fatal after retries | Rechecks fills and resting orders. When a fill lacks a client ID, the worker can recover it from the order details. If the create remains unresolved, the worker stops and keeps the order tracked for cleanup |
 | **Post-reconnect position mismatch** | Fatal | Cancels open orders and stops |
 
 ## Configuration
