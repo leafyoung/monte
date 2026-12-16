@@ -444,31 +444,41 @@ impl MarketRuntime {
     }
 
     fn record_event(&mut self, row: KalshiEventRow) {
+        self.record_with_live_time(row.timestamp_ns, row.received_timestamp_ns, row);
+    }
+
+    fn record_with_live_time(&mut self, event_ns: i64, live_rx_ns: i64, row: KalshiEventRow) {
         let mut updates = row.payload.live_updates(ArchivedTradeSide::Aggressor);
         if (self.contract_size - 1.0).abs() > 1e-12 {
             scale_live_updates(&mut updates, self.contract_size);
         }
+        self.live
+            .add(event_ns, live_rx_ns, row.source_sequence, updates);
         let rx_ns = row.received_timestamp_ns;
-        let _live_seq = self.live.add(
-            row.timestamp_ns,
-            rx_ns,
-            row.source_sequence,
-            updates,
-        );
         let seq = self.archive_seq;
         self.archive_seq += 1;
         self.writer
             .hold_with(rx_ns, move || row.into_avro_value(seq));
     }
 
-    /// Write a periodic synthetic book snapshot to Avro only (never to NATS, so
-    /// a quiet or frozen market is not falsely re-freshened on the live bus).
-    fn record_archive_only_snapshot(&mut self, row: KalshiEventRow) {
-        let rx_ns = row.received_timestamp_ns;
-        let seq = self.archive_seq;
-        self.archive_seq += 1;
-        self.writer
-            .hold_with(rx_ns, move || row.into_avro_value(seq));
+    fn record_minute_snapshot(&mut self, now_ns: i64) {
+        // Publish a seed for late subscribers without refreshing a frozen book.
+        // The archive still records the time the image was taken.
+        let Some(last_rx) = self.book.last_real_rx_ns else {
+            return;
+        };
+        let (bids, asks) = self.book.snapshot_levels();
+        let row = KalshiEventRow {
+            source_sequence: None,
+            exchange_clock: None,
+            timestamp_ns: now_ns,
+            event_timestamp_ns: None,
+            received_timestamp_ns: now_ns,
+            ticker: self.ticker.clone(),
+            symbol: self.symbol.clone(),
+            payload: KalshiPayload::Snapshot { bids, asks },
+        };
+        self.record_with_live_time(last_rx, last_rx, row);
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -720,22 +730,8 @@ impl App {
                 _ = minute_timer.tick() => {
                     let rx_ns = now_timestamp_ns()?;
                     for rt in self.markets.values_mut() {
-                        if !rt.book.seeded {
-                            continue;
-                        }
-                        let (bids, asks) = rt.book.snapshot_levels();
-                        let row = KalshiEventRow {
-                            source_sequence: None,
-                            exchange_clock: None,
-                            timestamp_ns: rx_ns,
-                            event_timestamp_ns: None,
-                            received_timestamp_ns: rx_ns,
-                            ticker: rt.ticker.clone(),
-                            symbol: rt.symbol.clone(),
-                            payload: KalshiPayload::Snapshot { bids, asks },
-                        };
-                        rt.record_archive_only_snapshot(row);
-                        rt.writer.release()?;
+                        rt.record_minute_snapshot(rx_ns);
+                        rt.flush()?;
                     }
                 }
                 first = ws.next() => {
@@ -1239,6 +1235,51 @@ async fn connect_authenticated_ws(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minute_snapshot_seeds_live_consumers_at_last_book_time() {
+        let schema =
+            Schema::parse_str(include_str!("../schemas/kalshi_market_event.avsc")).unwrap();
+        let market = MarketConfig {
+            ticker: "KXBTCPERP".into(),
+            instrument_symbol: "PERP.BTCUSDP".into(),
+            market_dir: "BTCUSDP".into(),
+            contract_size: 0.0001,
+            definition_json: "{}".into(),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("kalshi-minute-{}", now_timestamp_ns().unwrap()));
+        let mut rt = MarketRuntime::new(
+            &market,
+            KalshiCategory::Perp,
+            &dir,
+            Box::leak(Box::new(schema)),
+            Codec::Null,
+            1,
+            None,
+            &BestEffortNatsPublisher::disabled(),
+            "test",
+        )
+        .unwrap();
+        rt.book
+            .apply_snapshot_levels(vec![(40000, 200)], vec![(41000, 300)], 100);
+        rt.book.apply_delta(Side::Buy, 40000, 100, 200).unwrap();
+        rt.record_minute_snapshot(60_000_000_000);
+        assert_eq!(rt.live.pending_timestamps(), Some((200, 200)));
+        let [LiveMarketDataUpdate::BookSnapshot { bids, asks }] =
+            rt.live.pending_updates().unwrap()
+        else {
+            panic!("missing live snapshot")
+        };
+        assert_eq!(bids[0].price, 40000.0);
+        assert!((asks[0].quantity - 0.0003).abs() < 1e-12);
+        rt.flush().unwrap();
+        rt.book.clear();
+        rt.record_minute_snapshot(120_000_000_000);
+        assert!(rt.live.pending_timestamps().is_none());
+        rt.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn perp_snapshot_seeds_levels_for_negative_deltas() {
