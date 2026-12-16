@@ -1,6 +1,6 @@
 use super::live::{
-    HyperliquidLiveConfig, RecoveryLimits, schedule_cancel_action, spawn_live_venue_with,
-    spawn_live_venue_with_heartbeat,
+    HyperliquidLiveConfig, RecoveryLimits, reset_dms_arm_refused_for_test, schedule_cancel_action,
+    spawn_live_venue_with, spawn_live_venue_with_heartbeat,
 };
 use super::orders::{
     ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_POSTS_IN_FLIGHT, cloid_text,
@@ -1772,6 +1772,22 @@ impl Drop for RouteHold<'_> {
     }
 }
 
+/// The two warn-policy tests share the sticky-refused flag: hold this while
+/// they run so their flag resets cannot interleave.
+static DMS_POLICY_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn dms_warn_policy() -> std::sync::MutexGuard<'static, ()> {
+    let guard = DMS_POLICY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    reset_dms_arm_refused_for_test();
+    guard
+}
+
+fn warn_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
+    let mut config = live_config(socket, api);
+    config.dms_refusal_policy = Some(super::live::DmsRefusalPolicy::Warn);
+    config
+}
+
 fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
     HyperliquidLiveConfig {
         instrument: instrument(),
@@ -1783,6 +1799,8 @@ fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
         private_key_hex: KEY.to_owned(),
         account: None,
         leverage: Some(5),
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     }
 }
 
@@ -2360,6 +2378,8 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         leverage: Some(2),
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     };
     let mut venue = spawn_live_venue_with(
         config,
@@ -2403,6 +2423,8 @@ fn hyperliquid_testnet_takes_our_modifies() {
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         leverage: Some(2),
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     };
     let mut venue = spawn_live_venue_with(
         config,
@@ -2514,6 +2536,8 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
         private_key_hex: key,
         account,
         leverage: None,
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     };
     let mut venue = spawn_live_venue_with(config, signer, RecoveryLimits::default()).unwrap();
 
@@ -2790,6 +2814,7 @@ fn dead_man_switch_startup_arm_failure_aborts_startup() {
 
 #[test]
 fn dead_man_switch_volume_gate_disables_switch_without_aborting_startup() {
+    let _policy = dms_warn_policy();
     let socket = MockSocket::start();
     let api = MockApi::start();
     api.reply(
@@ -2801,7 +2826,7 @@ fn dead_man_switch_volume_gate_disables_switch_without_aborting_startup() {
     );
     let signer = HyperliquidSigner::new(KEY, true).unwrap();
     let mut venue = spawn_live_venue_with_heartbeat(
-        live_config(&socket, &api),
+        warn_config(&socket, &api),
         signer,
         RecoveryLimits::default(),
         Duration::from_millis(60),
@@ -2819,6 +2844,76 @@ fn dead_man_switch_volume_gate_disables_switch_without_aborting_startup() {
         api.route_count("exchange:scheduleCancel"),
         1,
         "volume-gated account must not send periodic refreshes or shutdown disarm"
+    );
+}
+
+#[test]
+fn warn_policy_sticky_refusal_never_re_attempts_the_arm() {
+    let _policy = dms_warn_policy();
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply(
+        "exchange:scheduleCancel",
+        json!({
+            "status": "err",
+            "response": "Too many cumulative requests sent (10001 > 10000) for cumulative volume traded $0.00. Place taker orders to free up 1 request per USDC traded."
+        }),
+    );
+    let venue = spawn_live_venue_with_heartbeat(
+        warn_config(&socket, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    // The one attempt the policy allows this process.
+    let _attempt = api.expect_action("scheduleCancel");
+    thread::sleep(Duration::from_millis(140)); // across heartbeats: no refreshes
+    drop(venue);
+    // A later session build in the same process: the refusal is sticky, the
+    // arm is not re-attempted, the session still opens and stays healthy.
+    let socket2 = MockSocket::start();
+    let mut venue2 = spawn_live_venue_with_heartbeat(
+        warn_config(&socket2, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(140));
+    assert!(venue2.check_health().is_ok());
+    drop(venue2);
+    assert_eq!(
+        api.route_count("exchange:scheduleCancel"),
+        1,
+        "sticky refusal must not re-attempt the arm on later session builds"
+    );
+}
+
+#[test]
+fn strict_policy_fails_startup_on_a_volume_gate_refusal() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply(
+        "exchange:scheduleCancel",
+        json!({
+            "status": "err",
+            "response": "Cannot set scheduled cancel time until enough volume traded. Required: $1000000."
+        }),
+    );
+    let mut config = live_config(&socket, &api);
+    config.dms_refusal_policy = Some(super::live::DmsRefusalPolicy::Strict);
+    let err = spawn_live_venue_with(
+        config,
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+    )
+    .err()
+    .expect("strict policy must fail startup on a refused arm");
+    assert!(
+        err.message().contains("dead-man switch"),
+        "unexpected error: {}",
+        err.message()
     );
 }
 
@@ -3286,6 +3381,8 @@ fn hip4_live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig
         private_key_hex: KEY.to_owned(),
         account: None,
         leverage: None,
+        skip_dead_man_arm: false,
+        dms_refusal_policy: None,
     }
 }
 

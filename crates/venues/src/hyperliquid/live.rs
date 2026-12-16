@@ -49,6 +49,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, sleep};
@@ -81,8 +82,48 @@ type DeadManRefreshFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Se
 /// Hyperliquid rejects `scheduleCancel` on accounts below $1M cumulative
 /// volume. When this specific error occurs at startup, disable the dead-man
 /// switch with a warning rather than blocking low-volume/testnet accounts.
+/// Task101 addition (2026-12-16, owner-approved): a refused arm because the
+/// account's cumulative request budget is exhausted ("Too many cumulative
+/// requests") disables the switch the same way — the refresh alone costs
+/// 11,520 weight/day against a 1,044 cap on our tier, so retrying would
+/// never succeed; the strategy's own watchdog is the kill-switch then.
 fn is_volume_gate_error(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("enough volume traded")
+    let error = error.to_ascii_lowercase();
+    error.contains("enough volume traded") || error.contains("too many cumulative requests")
+}
+
+/// What a refused `scheduleCancel` arm does at session build. `strict`
+/// (default) is the original semantics: any refused arm fails the session
+/// build. `warn` serves accounts that cannot arm — below Hyperliquid's
+/// cumulative volume threshold, or with the 24 h request budget exhausted:
+/// the refusal logs a warning, the session runs without the dead-man switch,
+/// and this process never re-attempts (each refused arm costs 2 of the
+/// address's request budget, which a session-rebuilding host would pay again
+/// and again). The caller may pin the policy per venue; otherwise env
+/// `MONTE_HL_DMS_REFUSAL_POLICY` decides (`warn` = warn, anything else =
+/// strict).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmsRefusalPolicy {
+    Strict,
+    Warn,
+}
+
+impl DmsRefusalPolicy {
+    fn from_env() -> Self {
+        match std::env::var("MONTE_HL_DMS_REFUSAL_POLICY").ok().as_deref() {
+            Some("warn") => Self::Warn,
+            _ => Self::Strict,
+        }
+    }
+}
+
+/// Set once a warn-policy arm is refused; later session builds in this
+/// process skip the attempt entirely. Never consulted under Strict.
+static DMS_ARM_REFUSED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn reset_dms_arm_refused_for_test() {
+    DMS_ARM_REFUSED.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Everything the venue needs to trade one Hyperliquid main-dex perp or HIP-4
@@ -108,6 +149,15 @@ pub struct HyperliquidLiveConfig {
     /// on the account, so every order is margined at it. Must be `None` for
     /// fully-collateralized HIP-4 outcomes.
     pub leverage: Option<u32>,
+    /// Skip the startup `scheduleCancel` dead-man arm. A refused arm costs 2 of
+    /// the address's 24 h request budget, so a host that rebuilds venue
+    /// sessions (feed storms) sets this after its first session instead of
+    /// paying the refusal again per rebuild; the session then runs with the
+    /// dead-man switch off (dms_enabled = false).
+    pub skip_dead_man_arm: bool,
+    /// Pin the dead-man-switch refusal policy for this venue; `None` resolves
+    /// from env `MONTE_HL_DMS_REFUSAL_POLICY` at session build (strict).
+    pub dms_refusal_policy: Option<DmsRefusalPolicy>,
 }
 
 /// Check the account, open the session, and start the venue. Sends no order.
@@ -222,21 +272,31 @@ fn start(
         orders.set_position(rest.position(&orders).await?);
         rest.log_request_budget().await;
         let socket = open_session(&config.websocket_url, &rest.account).await?;
-        let dms_enabled = match rest
-            .schedule_cancel(&mut orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
-            .await
+        let policy = config
+            .dms_refusal_policy
+            .unwrap_or_else(DmsRefusalPolicy::from_env);
+        let dms_enabled = if config.skip_dead_man_arm
+            || (policy == DmsRefusalPolicy::Warn && DMS_ARM_REFUSED.load(Ordering::Relaxed))
         {
-            Ok(()) => true,
-            Err(error) if is_volume_gate_error(&error) => {
-                eprintln!(
-                    "WARNING: Hyperliquid dead-man switch disabled because account is below \
-                     Hyperliquid's cumulative volume threshold ({error}); relying on process \
-                     liveness and alerting"
-                );
-                false
-            }
-            Err(error) => {
-                return Err(format!("cannot arm Hyperliquid dead-man switch: {error}"));
+            false
+        } else {
+            match rest
+                .schedule_cancel(&mut orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
+                .await
+            {
+                Ok(()) => true,
+                Err(error) if policy == DmsRefusalPolicy::Warn && is_volume_gate_error(&error) => {
+                    DMS_ARM_REFUSED.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "WARNING: Hyperliquid dead-man switch disabled because account is below \
+                         Hyperliquid's cumulative volume threshold ({error}); relying on process \
+                         liveness and alerting"
+                    );
+                    false
+                }
+                Err(error) => {
+                    return Err(format!("cannot arm Hyperliquid dead-man switch: {error}"));
+                }
             }
         };
         Ok::<(Socket, bool), String>((socket, dms_enabled))
