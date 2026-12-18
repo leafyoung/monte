@@ -44,7 +44,6 @@ impl QueueModel {
             SourceExchange::AftermathPerps
             | SourceExchange::Kuru
             | SourceExchange::Kuru2
-            | SourceExchange::Perpl
             | SourceExchange::Crystal => Some(Self::OrderByOrder),
             // Binance recordings from its 20-level partial stream are images;
             // its diff-depth recordings send changes, and `apply_changes`
@@ -91,6 +90,7 @@ impl QueueModel {
             | SourceExchange::Based
             | SourceExchange::Cdc
             | SourceExchange::Kucoin
+            | SourceExchange::Pendle
             | SourceExchange::Slipstream
             | SourceExchange::Travix
             | SourceExchange::Upbit

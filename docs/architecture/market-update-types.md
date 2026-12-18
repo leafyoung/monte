@@ -57,7 +57,6 @@ MarketDataUpdatePayload
   TradeOrder
     Kuru
     Kuru2
-    Perpl
     Crystal
   PublicTrade
     TradeUpdate
@@ -91,7 +90,7 @@ multi-level source update produces one callback, not one per level.
 - HelloTrade and unknown-side Databento records need direction inference; see
   [Live recording setup](../operations/recorder-setup/README.md).
 - A `TradeOrderUpdate` carries both a book change and a trade. Kuru, KURU2,
-  Perpl, and Crystal use typed variants, so consumers can read the
+  and Crystal use typed variants, so consumers can read the
   shared book or trade view without duplicating the event.
 
 ## Source fields
@@ -113,12 +112,12 @@ multi-level source update produces one callback, not one per level.
 | Hyperliquid BBO | Correct the top of the current aggregate book; live and replay both receive the corrected book as a snapshot. |
 | Kuru creation or cancellation | Apply a typed order update. |
 | Kuru trade | Apply a combined order and trade update. |
-| Perpl placement, change, cancellation, or expiry | Apply an order-level mutation with source metadata. |
-| Perpl maker fill | Apply a combined order and trade update. |
 | Crystal `OrdersUpdated` entry | Apply an order place, cancel, or decrease. |
 | Crystal `Fill` | Apply a combined order and trade update. |
 | UNIV3, UNIV4, or SLIPSTREAM `Swap` | Apply a public trade, then a level batch of the levels the swap moved. Each level carries the curve range it covers. |
 | UNIV4 `ModifyLiquidity` or `ProtocolFeeUpdated`, UNIV3 or SLIPSTREAM `Mint` or `Burn` | Apply a level batch of the levels it moved. |
+| PENDLE `Swap` | Apply a public trade on the attributed instrument (`PT` or `YT`, never both), then a level batch of the redrawn levels on both instruments. |
+| PENDLE `Mint`, `Burn`, `UpdateImpliedRate`, or `NewInterestIndex` | Apply a level batch of the redrawn levels. |
 | KURU2 live or non-live book record | Apply an order place or removal. |
 | KURU2 active trade record | Apply a combined order and trade update. |
 | KURU2 passive trade record | Apply a public trade only. |
@@ -143,8 +142,6 @@ Venue notes:
     `passive-bid-<lowPrice>` and `passive-ask-<lowPrice>`, recomputed from
     each band update, so a passive fill only prints the trade.
   - `minSizeAfterBlock` stale-size caps are not modelled.
-- **Perpl** lifecycle records can give reconstruction context without becoming
-  public trades.
 
 ## Removal of stale orders and levels
 
@@ -166,7 +163,7 @@ book snapshots and statistics do not change.
 
 ### From orders and trades, on order-by-order venues
 
-On Kuru, KURU2, Perpl, Crystal, and Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), a trade or
+On Kuru, KURU2, Crystal, and Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), a trade or
 a resting order proves no order crossing its price is still on the book, since
 the venue would have matched it. Every consumer's feed removes those orders as
 it applies the update (`Feed::remove_stale_orders`, called from
@@ -184,9 +181,9 @@ the same orders:
   and keeps asks at 100 and above.
 - Every order at each affected price goes.
 - For a fill carrying its maker's book change, P is the maker's resting price,
-  not the print (the reported trade execution price): a Perpl fill can print
-  below the bid it fills, and judging by the print would remove the maker's own
-  order. A bare trade has only its print.
+  not the print (the reported trade execution price), so a fill whose print
+  differs from the resting price does not remove the maker's own order. A bare
+  trade has only its print.
 - Comparisons are strict: orders at P stay, and a locked book is left alone.
 - A cancel or a full fill leaves nothing resting and removes nothing.
 - A fill's trade price is applied with the maker's book change, so the book
@@ -212,8 +209,8 @@ feed KURU2.MONUSDC removed 1 stale bid (20 at 0.0215) crossed by a trade at 0.02
 ### From level deltas, on level venues
 
 A level venue (Binance, Bitget, Bybit, CDC, Coinbase, Gate, Kraken, KuCoin,
-Lighter, OKX, Polymarket, Upbit, non-MBO Databento, Hyperliquid, HelloTrade,
-SLIPSTREAM, UNIV3, UNIV4) sends an absolute
+Lighter, OKX, PENDLE, Polymarket, Upbit, non-MBO Databento, Hyperliquid,
+HelloTrade, SLIPSTREAM, UNIV3, UNIV4) sends an absolute
 quantity per price and never a crossing book, so a delta that leaves a level
 resting proves the other side does not rest through it:
 
@@ -283,8 +280,6 @@ removed.
 - A KURU2 passive band is not removed: one on-chain band state gives its
   depth on both sides and each band update replaces it whole, so a consumer's
   feed may drop that depth until the band's next update restores it.
-- A Perpl order removed this way is remembered like an expired one, so a later
-  change request naming it still finds its side.
 
 `tests/test_kuru_stale_orders_signal_sampling.py` covers the known Kuru
 regression.

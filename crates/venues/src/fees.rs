@@ -11,7 +11,7 @@
 
 use crate::{
     atlas, based, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade,
-    hyperliquid, kraken, kucoin, kuru, kuru2, lighter, okx, perpl, polymarket, qfex, travix, univ3,
+    hyperliquid, kraken, kucoin, kuru, kuru2, lighter, okx, polymarket, qfex, travix, univ3,
     univ4,
 };
 use monte_execution::FeeBps;
@@ -96,9 +96,6 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // `ClearingHouse.market_params.fees_params` on Sui mainnet, 2026-12-10.
         // Priority taker fee (10 bps) applies only when `gas_price > epoch_RGP`.
         crate::aftermath_perps::definition::VENUE => bps(-0.5, 4.5),
-        // Tier 1, under $5M over 14 days (docs.perpl.xyz/exchange/fees),
-        // 2026-11.
-        perpl::definition::VENUE => bps(0.45, 3.45),
         // Tier 0, charged on every fill at execution; higher tiers are
         // rebated the next day.
         hellotrade::market::VENUE => bps(0.0, 2.0),
@@ -126,6 +123,10 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // and suffix their instrument IDs with `tickSpacing` rather than fee,
         // so there is no static bps default from the symbol alone.
         crate::slipstream::definition::VENUE => None,
+        // Pendle AMM swap fees depend on time to expiry (`exp(lnFeeRateRoot * T / 365d)`)
+        // and per-market router fee overrides (`factory.getMarketConfig(market, router)`),
+        // and are already baked into the projected PT/YT book prices.
+        crate::pendle::definition::VENUE => None,
         _ => None,
     }
 }
@@ -203,7 +204,6 @@ mod tests {
             ("KURU2.MONUSDC", (1.0, 2.0)),
             ("CRYSTAL.MONUSDC", (-0.5, 3.5)),
             ("AFPERPS.BTCUSDCP", (-0.5, 4.5)),
-            ("PERPL.MONAUSDP", (0.45, 3.45)),
             ("HELLOTRADE.BTCUSDCP", (0.0, 2.0)),
             ("QFEX.AAPLUSDP", (5.0, 10.0)),
             ("UNIV3.143.MONUSDC_3000", (-30.0, 30.0)),
@@ -233,6 +233,9 @@ mod tests {
             "UNIV3.143.MONUSDC_10000",
             // Slipstream suffixes tick spacing, not fee, and uses dynamic fees.
             "SLIPSTREAM.99901.KNTQHYPE_200",
+            // Pendle AMM swap fees scale with time-to-expiry and router fee overrides.
+            "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
         ] {
             assert_eq!(fees(instrument), None, "{instrument}");
         }

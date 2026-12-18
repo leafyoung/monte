@@ -73,6 +73,7 @@ and process layout.
 | KuCoin | [✓](venues/market-data/kucoin.md) |  | CEX | Spot, perpetual | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | CEX | Spot, perpetual | Levels |
+| Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | Monad | PT, YT (AMM) | Levels, drawn from each pool |
 | Polymarket | [✓](venues/market-data/polymarket.md) | [✓](venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
 | QFEX | [✓](venues/market-data/qfex.md) | [✓](venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
 | Travix | [✓](venues/market-data/travix.md) | [✓](venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |
@@ -129,6 +130,7 @@ and process layout.
   [Fit Signals](signals/fit-signals.md) (fit-ready feature Signals for model fitting),
   [Write a New Signal](core-workflow/writing-a-new-signal.md),
   [Sample Signals](core-workflow/signal-sampling.md),
+  [Historical Candle Replay](core-workflow/candle-replay.md),
   [Use Signal Viewer](core-workflow/signal-viewer.md)
 - Models and strategies:
   [Signal Research Best Practices](core-workflow/signal-research-best-practices.md),
@@ -166,6 +168,9 @@ each piece works underneath is in the internals sections below.
 - **Record market data**
   - [Live Recording Setup](operations/recorder-setup/README.md): recorder
     environment, per-venue settings, supervision, and repair.
+  - [External Feeds & Archiving](operations/external-feeds.md): publish
+    canonical envelopes from external producers, archive them with
+    `envelope_archiver`, and replay them in research and simulation.
   - [Data Backfill](operations/data-backfill/README.md): record a past range,
     build fixtures, and repair history.
   - [Data Dashboard](operations/dashboard.md): coverage and hourly stats.
@@ -174,6 +179,9 @@ each piece works underneath is in the internals sections below.
 - **Trade live**
   - [Running Live Strategies](operations/live-strategies.md): shadow mode,
     live mode, and pre-trade checks.
+  - [Headless Signal Runner](operations/signal-runner.md): stream live
+    `SignalGraph` outputs to external consumers over NATS, TCP, Unix sockets,
+    or stdout without trading.
   - [Using Testnets](operations/testnets.md): running order entry and recorders
     against testnet/staging deployments instead of mainnet.
   - [Order Entry](venues/order-entry/README.md): how each venue's order
